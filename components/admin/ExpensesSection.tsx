@@ -15,7 +15,7 @@ import {
   CartesianGrid,
 } from "recharts";
 import { CalendarDays, Flame, Receipt, TrendingDown, TrendingUp, Wallet } from "lucide-react";
-import { EXPENSE_CONFIG } from "@/lib/admin-fields";
+import { EXPENSE_SYNCED_CONFIG } from "@/lib/synced-config";
 import GenericEditor from "./GenericEditor";
 import Card from "./ui/Card";
 import StatTile from "./ui/StatTile";
@@ -36,10 +36,19 @@ const CATEGORY_SLOT: Record<string, number> = {
   Health: 6,
   Entertainment: 7,
   Other: 8,
+  Groceries: 7,
+  Family: 5,
+  Education: 6,
+  "Personal care": 3,
+  Gifts: 2,
 };
 const catColor = (c: string) => `var(--series-${CATEGORY_SLOT[c] ?? 8})`;
 
 const monthKey = (d: string) => d.slice(0, 7);
+
+// Money paid from the household's pocket (tagged "home" in the Artha app) is
+// tracked but isn't part of your own spending, matching the app's headline.
+const isHome = (e: Expense) => e.spent_from === "home";
 
 function monthLabel(key: string) {
   const d = new Date(`${key}-01T00:00:00Z`);
@@ -88,7 +97,7 @@ export default function ExpensesSection({
   initialItems: Expense[];
 }) {
   const supabase = createClient();
-  const [items, setItems] = useState<Expense[]>(initialItems);
+  const [allItems, setItems] = useState<Expense[]>(initialItems);
   const [month, setMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
   const [hoverCat, setHoverCat] = useState<string | null>(null);
   const [pickedCat, setPickedCat] = useState<string | null>(null);
@@ -96,6 +105,16 @@ export default function ExpensesSection({
   const onEditorChange = useCallback(
     (rows: Record<string, unknown>[]) => setItems(rows as unknown as Expense[]),
     []
+  );
+
+  // Your own money drives every figure below; household money is shown apart.
+  const items = useMemo(() => allItems.filter((e) => !isHome(e)), [allItems]);
+  const homeMonth = useMemo(
+    () =>
+      allItems
+        .filter((e) => isHome(e) && monthKey(e.expense_date) === month)
+        .reduce((s, e) => s + Number(e.amount), 0),
+    [allItems, month]
   );
 
   const trend = useMemo(() => {
@@ -142,11 +161,11 @@ export default function ExpensesSection({
   const listed = pickedCat ? monthItems.filter((e) => e.category === pickedCat) : monthItems;
 
   const months = useMemo(() => {
-    const keys = new Set(items.map((e) => monthKey(e.expense_date)));
+    const keys = new Set(allItems.map((e) => monthKey(e.expense_date)));
     keys.add(new Date().toISOString().slice(0, 7));
     keys.add(month);
     return Array.from(keys).sort().reverse();
-  }, [items, month]);
+  }, [allItems, month]);
 
   if (!supabase) {
     return <p className="text-sm text-[var(--bad)]">Supabase isn&rsquo;t configured in this deployment.</p>;
@@ -173,12 +192,15 @@ export default function ExpensesSection({
             ))}
           </select>
         </label>
-        <span className="text-xs text-faint">{monthItems.length} transactions</span>
+        <span className="text-xs text-faint">
+          {monthItems.length} transactions
+          {homeMonth > 0 ? ` · ${formatBDT(homeMonth)} home money not counted` : ""}
+        </span>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatTile
-          label="Spent this month"
+          label="My money spent this month"
           value={total}
           format={formatBDT}
           icon={Wallet}
@@ -352,7 +374,7 @@ export default function ExpensesSection({
       )}
 
       <GenericEditor
-        config={EXPENSE_CONFIG}
+        config={EXPENSE_SYNCED_CONFIG}
         initialItems={initialItems as unknown as Record<string, unknown>[]}
         supabase={supabase}
         onItemsChange={onEditorChange}

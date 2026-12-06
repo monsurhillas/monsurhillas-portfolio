@@ -2,14 +2,16 @@
 
 import { useCallback, useMemo, useState } from "react";
 import { CalendarClock, Percent, PiggyBank, Wallet } from "lucide-react";
-import { FINANCIAL_INSTRUMENT_CONFIG } from "@/lib/admin-fields";
+import { FINANCE_SYNCED_CONFIG } from "@/lib/synced-config";
 import GenericEditor from "./GenericEditor";
 import { createClient } from "@/lib/supabase/client";
 import { formatBDT } from "@/lib/chart-colors";
 import {
+  activeItems,
   buildActionables,
   buildInterestEvents,
   daysBetween,
+  isActive,
   windowTotals,
   yieldStats,
 } from "@/lib/finance-calc";
@@ -40,10 +42,11 @@ import RateLadder from "./finance/RateLadder";
 import TaxSplit from "./finance/TaxSplit";
 import MaturityList from "./finance/MaturityList";
 import HoldingsTable from "./finance/HoldingsTable";
+import HistoryPanel from "./finance/HistoryPanel";
 import AmcCard from "./finance/AmcCard";
 import type { FinancialInstrument } from "@/lib/types";
 
-type Tab = "overview" | "income" | "holdings" | "manage";
+type Tab = "overview" | "income" | "holdings" | "history" | "manage";
 type Selection = { kind: "type" | "inst"; key: string } | null;
 
 export default function FinancesSection({
@@ -56,7 +59,7 @@ export default function FinancesSection({
   const [tab, setTab] = useState<Tab>("overview");
   const [scope, setScope] = useState<Scope>("all");
   const [selection, setSelection] = useState<Selection>(null);
-  const [items, setItems] = useState<FinancialInstrument[]>(initialItems);
+  const [allItems, setItems] = useState<FinancialInstrument[]>(initialItems);
   const supabase = createClient();
 
   const patchItem = useCallback(
@@ -69,10 +72,15 @@ export default function FinancesSection({
     []
   );
 
+  // Encashed holdings are history: they never count in totals, interest or alerts.
+  const items = useMemo(() => activeItems(allItems), [allItems]);
+  const history = useMemo(() => allItems.filter((i) => !isActive(i)), [allItems]);
+
   // Everything below the scope row is computed from the scoped slice, so every
   // figure and chart always agrees with the filter.
   const scoped = useMemo(() => items.filter((i) => inScope(i, scope)), [items, scope]);
   const counts = useMemo(() => scopeCounts(items), [items]);
+  const scopedHistory = useMemo(() => history.filter((i) => inScope(i, scope)), [history, scope]);
 
   const events = useMemo(() => buildInterestEvents(scoped, today, 365), [scoped, today]);
   const actions = useMemo(() => buildActionables(scoped, events, today), [scoped, events, today]);
@@ -120,6 +128,7 @@ export default function FinancesSection({
             { value: "overview", label: "Overview" },
             { value: "income", label: "Income" },
             { value: "holdings", label: "Holdings", badge: scoped.length },
+            { value: "history", label: "History", badge: history.length > 0 ? history.length : undefined },
             { value: "manage", label: "Manage", badge: verifyCount > 0 ? `${verifyCount} to verify` : undefined },
           ]}
         />
@@ -163,7 +172,7 @@ export default function FinancesSection({
               format={formatBDT}
               icon={CalendarClock}
               tone="accent"
-              hint={`${next30.fdr.count + next30.sanchaypatra.count} payouts expected`}
+              hint={`${next30.fdr.count + next30.sanchaypatra.count} payouts expected · ${formatBDT(next30.total.gross)} before tax`}
               delay={3}
             />
             <StatTile
@@ -228,10 +237,20 @@ export default function FinancesSection({
 
       {tab === "holdings" && <HoldingsTable rows={rows} />}
 
+      {tab === "history" && (
+        <HistoryPanel
+          active={items}
+          history={scopedHistory}
+          today={today}
+          supabase={supabase}
+          onPatch={patchItem}
+        />
+      )}
+
       {tab === "manage" && (
         <GenericEditor
-          config={FINANCIAL_INSTRUMENT_CONFIG}
-          initialItems={items as unknown as Record<string, unknown>[]}
+          config={FINANCE_SYNCED_CONFIG}
+          initialItems={allItems as unknown as Record<string, unknown>[]}
           supabase={supabase}
           onItemsChange={onEditorChange}
         />
