@@ -50,6 +50,10 @@ export function monthKey(iso: string): string {
 
 // ---------------------------------------------------------------- basics
 
+/** Holdings you still own. Encashed ones are history and never count in totals, events or reminders. */
+export const isActive = (i: FinancialInstrument): boolean => i.status !== "encashed";
+export const activeItems = (items: FinancialInstrument[]): FinancialInstrument[] => items.filter(isActive);
+
 const num = (v: unknown): number => Number(v) || 0;
 
 /** Amount that earns interest: principal, falling back to current value. */
@@ -97,6 +101,12 @@ export function cycleMonths(days: number): number | null {
 export function cycleEnd(from: string, days: number, n = 1): string {
   const m = cycleMonths(days);
   return m ? addMonths(from, m * n) : addDays(from, days * n);
+}
+
+/** Start date of a cycle that ends on `end`, for holdings with no start date on file. */
+function cycleStartBefore(end: string, days: number): string {
+  const m = cycleMonths(days);
+  return m ? addMonths(end, -m) : addDays(end, -days);
 }
 
 export function interestFor(
@@ -181,6 +191,7 @@ export interface InterestEvent extends Interest {
   rate: number;
   taxRate: number;
   recurring: boolean; // a projected repeat cycle (not the next one)
+  partial?: boolean; // an in-term payout (monthly/quarterly FDR), not the payout at the end of the cycle
 }
 
 export function instrumentLabel(i: FinancialInstrument): string {
@@ -220,26 +231,41 @@ export function buildInterestEvents(
     if (i.type === "FDR" && i.maturity_date) {
       const days = cycleDays(i);
       if (!days) continue;
+      const totalMonths = cycleMonths(days) ?? days / 30.4167;
       const per = interestFor(base, rate, days, taxRate);
-      let date = i.maturity_date;
+      // Monthly / quarterly / half-yearly FDRs pay interest during the term; the rest comes at the end of the cycle.
+      const step = FREQ_MONTHS[i.payout_frequency] ?? 0;
+      const base0 = { id: i.id, label: instrumentLabel(i), kind: "FDR" as const, base, rate, taxRate };
+      let end = i.maturity_date;
       let n = 0;
-      while (date <= limit && n < 40) {
-        if (date >= today) {
-          events.push({
-            ...per,
-            id: i.id,
-            label: instrumentLabel(i),
-            kind: "FDR",
-            date,
-            base,
-            rate,
-            taxRate,
-            recurring: n > 0,
-          });
+      while (end <= limit && n < 40) {
+        const start = n === 0 ? i.start_date || cycleStartBefore(i.maturity_date, days) : cycleEnd(i.maturity_date, days, n - 1);
+        const dates: string[] = [];
+        if (step > 0 && step < totalMonths - 0.01) {
+          for (let k = 1; k < 400; k += 1) {
+            const d = addMonths(start, k * step);
+            if (d >= end) break;
+            dates.push(d);
+          }
         }
+        dates.push(end);
+        dates.forEach((date, idx) => {
+          if (date < today || date > limit) return;
+          const last = idx === dates.length - 1;
+          const share = dates.length === 1 ? 1 : (last ? Math.max(totalMonths - step * (dates.length - 1), 0.01) : step) / totalMonths;
+          events.push({
+            ...base0,
+            gross: per.gross * share,
+            tax: per.tax * share,
+            net: per.net * share,
+            date,
+            recurring: n > 0,
+            partial: !last,
+          });
+        });
         if (!i.auto_renew) break;
         n += 1;
-        date = cycleEnd(i.maturity_date, days, n);
+        end = cycleEnd(i.maturity_date, days, n);
       }
     }
 
@@ -326,6 +352,42 @@ export function windowTotals(
       net: fdr.net + sp.net,
     },
   };
+}
+
+export interface WindowGroup {
+  id: string;
+  label: string;
+  kind: "FDR" | "Sanchaypatra";
+  gross: number;
+  tax: number;
+  net: number;
+  count: number;
+  first: string;
+  last: string;
+  recurring: boolean;
+}
+
+/**
+ * The same payouts windowTotals() adds up, grouped by holding, so the list under the total always
+ * contains exactly the holdings behind that number (a repeating FDR counts once with its payout count).
+ */
+export function windowGroups(events: InterestEvent[], today: string, days: number): WindowGroup[] {
+  const end = addDays(today, days);
+  const map = new Map<string, WindowGroup>();
+  for (const e of events) {
+    if (e.date < today || e.date > end) continue;
+    const g = map.get(e.id);
+    if (g) {
+      g.gross += e.gross;
+      g.tax += e.tax;
+      g.net += e.net;
+      g.count += 1;
+      g.last = e.date;
+    } else {
+      map.set(e.id, { id: e.id, label: e.label, kind: e.kind, gross: e.gross, tax: e.tax, net: e.net, count: 1, first: e.date, last: e.date, recurring: e.recurring });
+    }
+  }
+  return [...map.values()].sort((a, b) => a.first.localeCompare(b.first) || b.net - a.net);
 }
 
 export interface MonthBucket {
@@ -433,6 +495,15 @@ export function isOutlier(i: FinancialInstrument, today: string): boolean {
   return ratio > 3 || ratio < 1 / 3;
 }
 
+/** Institution name with Ltd/Bank/PLC stripped, shared by exposure and the alerts that point at it. */
+export function institutionName(i: FinancialInstrument): string {
+  const name = (i.institution || "Unspecified")
+    .replace(/\b(limited|ltd\.?|plc|bank)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return name || "Unspecified";
+}
+
 export interface InstitutionExposure {
   institution: string;
   amount: number;
@@ -474,6 +545,8 @@ export type Severity = "high" | "medium" | "low";
 
 export interface Actionable {
   key: string;
+  /** Holdings this alert is about: tapping the alert opens them. */
+  ids: string[];
   severity: Severity;
   title: string;
   detail: string;
@@ -499,6 +572,7 @@ export function buildActionables(
   if (verify.length) {
     out.push({
       key: "verify-rate",
+      ids: verify.map((i) => i.id),
       severity: "high",
       title: `Confirm the new rate on ${verify.length} renewed FDR${
         verify.length > 1 ? "s" : ""
@@ -519,6 +593,7 @@ export function buildActionables(
     const first = soon.map((i) => i.maturity_date as string).sort()[0];
     out.push({
       key: "rolling-soon",
+      ids: soon.map((i) => i.id),
       severity: "medium",
       title: `${soon.length} FDR${soon.length > 1 ? "s" : ""} mature within 7 days`,
       detail: `${names(soon)} — first on ${first}. ${
@@ -538,6 +613,7 @@ export function buildActionables(
   if (noRate.length) {
     out.push({
       key: "no-rate",
+      ids: noRate.map((i) => i.id),
       severity: "medium",
       title: `${noRate.length} holding${noRate.length > 1 ? "s have" : " has"} no interest rate`,
       detail: `${names(noRate)}. Add the rate so projections include them.`,
@@ -553,6 +629,7 @@ export function buildActionables(
   if (stale.length) {
     out.push({
       key: "stale-balance",
+      ids: stale.map((i) => i.id),
       severity: "medium",
       title: `Update ${stale.length} balance${stale.length > 1 ? "s" : ""}`,
       detail: `${names(stale)} not updated for over ${STALE_DAYS} days. Their running value drifts from the real balance, so refresh it from the statement.`,
@@ -569,6 +646,7 @@ export function buildActionables(
   if (mismatch.length) {
     out.push({
       key: "mismatch",
+      ids: mismatch.map((i) => i.id),
       severity: "medium",
       title: `Principal and current value differ on ${mismatch.length} holding${
         mismatch.length > 1 ? "s" : ""
@@ -584,6 +662,7 @@ export function buildActionables(
   if (noDates.length) {
     out.push({
       key: "no-dates",
+      ids: noDates.map((i) => i.id),
       severity: "low",
       title: `${noDates.length} holding${noDates.length > 1 ? "s are" : " is"} missing dates`,
       detail: `${names(noDates)}. Dates drive maturity and payout schedules.`,
@@ -600,6 +679,7 @@ export function buildActionables(
     if (hi - lo >= 1.5) {
       out.push({
         key: "rate-spread",
+        ids: items.filter((i) => i.type === "FDR" && num(i.interest_rate) > 0).sort((a, b) => num(a.interest_rate) - num(b.interest_rate)).map((i) => i.id),
         severity: "low",
         title: `FDR rates range from ${lo}% to ${hi}%`,
         detail:
@@ -613,6 +693,7 @@ export function buildActionables(
   if (exposure.length && exposure[0].pct >= 25) {
     out.push({
       key: "concentration",
+      ids: items.filter((i) => (i.type === "FDR" || i.type === "DPS" || i.type === "Sanchaypatra") && institutionName(i) === exposure[0].institution).map((i) => i.id),
       severity: "low",
       title: `${exposure[0].institution} holds ${exposure[0].pct.toFixed(0)}% of your deposits`,
       detail: `Deposit insurance covers about Tk ${DEPOSIT_INSURANCE_LIMIT.toLocaleString(
@@ -626,6 +707,7 @@ export function buildActionables(
   if (next) {
     out.push({
       key: "next-inflow",
+      ids: [next.id],
       severity: "low",
       title: `Next interest arrives ${next.date}`,
       detail: `${next.label}: about Tk ${Math.round(next.net).toLocaleString(

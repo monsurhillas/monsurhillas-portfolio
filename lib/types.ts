@@ -142,7 +142,13 @@ export interface FinancialInstrument {
   tax_rate: number; // source tax on interest, % (10 with TIN)
   renewal_count: number;
   last_renewed_at: string | null;
-  payout_frequency: string; // Monthly / Quarterly / Half-yearly / At maturity
+  payout_frequency: string; // Monthly / Quarterly / Half-yearly / At maturity (FDR and Sanchaypatra)
+  // Encashment: an encashed holding is history. It leaves totals, interest
+  // projections and reminders, and is kept with what came back.
+  status?: "active" | "encashed";
+  encashed_at?: string | null;
+  encashed_amount?: number | null;
+  encash_note?: string;
   created_at: string;
   updated_at: string;
 }
@@ -167,6 +173,9 @@ export interface Expense {
   amount: number;
   description: string;
   payment_method: string;
+  // "home" = paid with the household's money (not counted as your own spending).
+  // Rows saved before the tag existed have no value and count as your own.
+  spent_from?: "self" | "home" | null;
   created_at: string;
 }
 
